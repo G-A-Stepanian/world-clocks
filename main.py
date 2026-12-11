@@ -1,47 +1,122 @@
 import math
 import sys
-from datetime import datetime, timedelta, timezone
+import zoneinfo
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from PyQt6.QtCore import QPointF, QSettings, Qt, QTimer
-from PyQt6.QtGui import QAction, QActionGroup, QColor, QFont, QPainter, QPen
-from PyQt6.QtWidgets import QApplication, QHBoxLayout, QMainWindow, QMenu, QWidget
+from PyQt6.QtGui import QAction, QColor, QFont, QPainter, QPen
+from PyQt6.QtWidgets import (
+    QApplication, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMainWindow, QMenu, QPushButton, QScrollArea,
+    QVBoxLayout, QWidget,
+)
 
-ALL_OFFSETS = list(range(3, 15))  # UTC+3 ... UTC+14
-
-CITIES = {
-    3: "Москва, Минск",
-    4: "Дубай, Баку",
-    5: "Ташкент, Карачи",
-    6: "Дакка, Бишкек",
-    7: "Бангкок, Джакарта",
-    8: "Пекин, Сингапур",
-    9: "Токио, Сеул",
-    10: "Владивосток, Брисбен",
-    11: "Магадан, Нумеа",
-    12: "Сува, Камчатка",
-    13: "Нукуалофа, Токелау",
-    14: "Киритимати",
-}
-
-SCALE = 0.65  # размер уменьшен на 35%
+REGIONS = {"Africa", "America", "Antarctica", "Asia", "Atlantic",
+           "Australia", "Europe", "Indian", "Pacific"}
+DEFAULT_ZONES = ["Europe/Moscow", "Europe/Podgorica", "Asia/Tokyo"]
+BG = "#1c1c1e"
+SCALE = 0.65
+TEXT_SCALE = 1.2  # подписи на 20% крупнее
 
 
-def now_at(offset_hours):
-    return datetime.now(timezone.utc) + timedelta(hours=offset_hours)
+def all_zone_keys():
+    keys = [k for k in zoneinfo.available_timezones()
+            if "/" in k and k.split("/")[0] in REGIONS]
+    keys.append("UTC")
+    return sorted(keys)
+
+
+def city_name(key):
+    return key.split("/")[-1].replace("_", " ")
+
+
+def fmt_offset(dt):
+    minutes = int(dt.utcoffset().total_seconds() // 60)
+    sign = "+" if minutes >= 0 else "-"
+    h, m = divmod(abs(minutes), 60)
+    return f"UTC{sign}{h}" + (f":{m:02d}" if m else "")
+
+
+class ZoneDialog(QDialog):
+    def __init__(self, selected, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Выбор часовых поясов")
+        self.resize(460, 560)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Отметьте часовые пояса (любые в мире). Поиск по названию:"))
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Например: Tokyo, Europe, New York")
+        self.search.textChanged.connect(self.apply_filter)
+        lay.addWidget(self.search)
+
+        self.listw = QListWidget()
+        for key in all_zone_keys():
+            off = fmt_offset(datetime.now(ZoneInfo(key)))
+            item = QListWidgetItem(f"{key.replace('_', ' ')}   ({off})")
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if key in selected
+                               else Qt.CheckState.Unchecked)
+            self.listw.addItem(item)
+        self.listw.itemChanged.connect(self.update_count)
+        lay.addWidget(self.listw)
+
+        row = QHBoxLayout()
+        self.count_label = QLabel()
+        row.addWidget(self.count_label)
+        row.addStretch()
+        clear = QPushButton("Снять все")
+        clear.clicked.connect(self.clear_all)
+        row.addWidget(clear)
+        lay.addLayout(row)
+
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        lay.addWidget(self.buttons)
+        self.update_count()
+
+    def apply_filter(self, text):
+        t = text.strip().lower().replace(" ", "_")
+        for i in range(self.listw.count()):
+            it = self.listw.item(i)
+            key = it.data(Qt.ItemDataRole.UserRole).lower()
+            it.setHidden(bool(t) and t not in key)
+
+    def clear_all(self):
+        self.listw.blockSignals(True)
+        for i in range(self.listw.count()):
+            self.listw.item(i).setCheckState(Qt.CheckState.Unchecked)
+        self.listw.blockSignals(False)
+        self.update_count()
+
+    def checked_keys(self):
+        return [self.listw.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(self.listw.count())
+                if self.listw.item(i).checkState() == Qt.CheckState.Checked]
+
+    def update_count(self, *_):
+        n = len(self.checked_keys())
+        self.count_label.setText(f"Выбрано: {n}")
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(n > 0)
 
 
 class AnalogClock(QWidget):
-    LABEL_H = 46
+    LABEL_H = 58
 
-    def __init__(self, offset, parent=None):
+    def __init__(self, key, parent=None):
         super().__init__(parent)
-        self.offset = offset
-        self.setMinimumSize(int(150 * SCALE), int(131 * SCALE) + 10 + self.LABEL_H)
+        self.key = key
+        self.tz = ZoneInfo(key)
+        self.setMinimumSize(118, int(131 * SCALE) + 10 + self.LABEL_H)
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        t = now_at(self.offset)
+        p.fillRect(self.rect(), QColor(BG))
+        t = datetime.now(self.tz)
         side = min(self.width(), self.height() - self.LABEL_H) - 10
         cx, cy = self.width() / 2, 5 + side / 2
         r = side / 2
@@ -68,8 +143,7 @@ class AnalogClock(QWidget):
                 QPointF(cx + r * length * math.sin(a), cy - r * length * math.cos(a)),
             )
 
-        sec = t.second + t.microsecond / 1e6
-        minute = t.minute + sec / 60
+        minute = t.minute + t.second / 60
         hour = (t.hour % 12) + minute / 60
         hand(hour * 30, 0.5, 3, "#222")
         hand(minute * 6, 0.75, 2, "#222")
@@ -79,24 +153,21 @@ class AnalogClock(QWidget):
         p.drawEllipse(QPointF(cx, cy), 2.5, 2.5)
 
         top = int(2 * r + 10)
-        fm = self.fontMetrics()
-        p.setPen(QColor("#111"))
+        line_h = 17
+        p.setPen(QColor("#ffffff"))
         f = QFont(self.font())
-        f.setPointSize(10)
+        f.setPointSizeF(10 * TEXT_SCALE)
         f.setBold(True)
         p.setFont(f)
-        p.drawText(0, top, self.width(), 14, Qt.AlignmentFlag.AlignCenter, f"UTC+{self.offset}")
+        p.drawText(0, top, self.width(), line_h, Qt.AlignmentFlag.AlignCenter, fmt_offset(t))
 
         f.setBold(False)
-        f.setPointSize(8)
+        f.setPointSizeF(8 * TEXT_SCALE)
         p.setFont(f)
-        cities = CITIES.get(self.offset, "")
-        cities = p.fontMetrics().elidedText(cities, Qt.TextElideMode.ElideRight, self.width() - 4)
-        p.setPen(QColor("#555"))
-        p.drawText(0, top + 14, self.width(), 14, Qt.AlignmentFlag.AlignCenter, cities)
-
-        p.setPen(QColor("#111"))
-        p.drawText(0, top + 28, self.width(), 14, Qt.AlignmentFlag.AlignCenter,
+        name = p.fontMetrics().elidedText(city_name(self.key), Qt.TextElideMode.ElideRight,
+                                          self.width() - 4)
+        p.drawText(0, top + line_h, self.width(), line_h, Qt.AlignmentFlag.AlignCenter, name)
+        p.drawText(0, top + 2 * line_h, self.width(), line_h, Qt.AlignmentFlag.AlignCenter,
                    t.strftime("%H:%M:%S"))
 
 
@@ -108,39 +179,29 @@ class MainWindow(QMainWindow):
         self.selected = self.load_selected()
         self.clocks = []
 
-        central = QWidget()
-        self.row = QHBoxLayout(central)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setStyleSheet(f"background-color: {BG};")
+        self.inner = QWidget()
+        self.row = QHBoxLayout(self.inner)
         self.row.setContentsMargins(6, 6, 6, 6)
         self.row.setSpacing(4)
-        self.setCentralWidget(central)
+        self.scroll.setWidget(self.inner)
+        self.setCentralWidget(self.scroll)
 
         self.top_action = QAction("Поверх всех окон", self, checkable=True)
         self.top_action.setShortcut("Ctrl+T")
         self.top_action.toggled.connect(self.set_on_top)
         self.addAction(self.top_action)
-        view_menu = self.menuBar().addMenu("Вид")
-        view_menu.addAction(self.top_action)
+        self.menuBar().addMenu("Вид").addAction(self.top_action)
 
-        zones_menu = self.menuBar().addMenu("Часовые пояса")
-        count_menu = zones_menu.addMenu("Количество")
-        self.count_group = QActionGroup(self)
-        self.count_group.setExclusive(True)
-        self.count_actions = {}
-        for n in range(1, len(ALL_OFFSETS) + 1):
-            a = QAction(str(n), self, checkable=True)
-            a.triggered.connect(lambda _=False, n=n: self.set_count(n))
-            self.count_group.addAction(a)
-            count_menu.addAction(a)
-            self.count_actions[n] = a
-        zones_menu.addSeparator()
-        self.zone_actions = {}
-        for off in ALL_OFFSETS:
-            a = QAction(f"UTC+{off}  {CITIES[off]}", self, checkable=True)
-            a.toggled.connect(lambda checked, off=off: self.toggle_zone(off, checked))
-            zones_menu.addAction(a)
-            self.zone_actions[off] = a
-
-        self.refresh()
+        self.pick_action = QAction("Выбрать часовые пояса…", self)
+        self.pick_action.setShortcut("Ctrl+L")
+        self.pick_action.triggered.connect(self.choose_zones)
+        self.addAction(self.pick_action)
+        self.menuBar().addMenu("Часовые пояса").addAction(self.pick_action)
 
         self.top_action.setChecked(self.settings.value("on_top", True, type=bool))
         self.set_on_top(self.top_action.isChecked())
@@ -150,12 +211,19 @@ class MainWindow(QMainWindow):
         self.timer.start(200)
 
     def load_selected(self):
-        raw = self.settings.value("zones", "", type=str)
-        try:
-            vals = sorted({int(x) for x in raw.split(",") if x} & set(ALL_OFFSETS))
-        except ValueError:
-            vals = []
-        return vals or list(ALL_OFFSETS)
+        raw = self.settings.value("zones_v2", "", type=str)
+        valid = set(all_zone_keys())
+        keys = [k for k in raw.split("|") if k in valid]
+        return keys
+
+    def choose_zones(self):
+        dlg = ZoneDialog(self.selected or DEFAULT_ZONES, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.selected = dlg.checked_keys()
+            self.settings.setValue("zones_v2", "|".join(self.selected))
+            self.refresh()
+            return True
+        return False
 
     def refresh(self):
         while self.row.count():
@@ -163,50 +231,24 @@ class MainWindow(QMainWindow):
             if item.widget():
                 item.widget().setParent(None)
                 item.widget().deleteLater()
+        now = datetime.now(ZoneInfo("UTC"))
+        ordered = sorted(self.selected,
+                         key=lambda k: (now.astimezone(ZoneInfo(k)).utcoffset(), k))
         self.clocks = []
-        for off in self.selected:
-            c = AnalogClock(off)
+        for key in ordered:
+            c = AnalogClock(key)
             self.clocks.append(c)
             self.row.addWidget(c)
-
-        for off, a in self.zone_actions.items():
-            a.blockSignals(True)
-            a.setChecked(off in self.selected)
-            a.blockSignals(False)
-        n = len(self.selected)
-        self.count_actions[n].setChecked(True)
-
-        self.settings.setValue("zones", ",".join(map(str, self.selected)))
         self.row.activate()
-        self.adjustSize()
-
-    def set_count(self, n):
-        sel = list(self.selected)
-        if n < len(sel):
-            sel = sel[:n]
-        else:
-            for off in ALL_OFFSETS:
-                if len(sel) >= n:
-                    break
-                if off not in sel:
-                    sel.append(off)
-        self.selected = sorted(sel)
-        self.refresh()
-
-    def toggle_zone(self, off, checked):
-        sel = set(self.selected)
-        if checked:
-            sel.add(off)
-        else:
-            sel.discard(off)
-        if not sel:
-            sel = {off}
-        self.selected = sorted(sel)
-        self.refresh()
+        hint = self.inner.sizeHint()
+        screen = self.screen().availableGeometry().width() if self.screen() else 1400
+        self.resize(min(hint.width() + 4, screen), hint.height() + 24)
 
     def set_on_top(self, on):
+        was_visible = self.isVisible()
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
-        self.show()
+        if was_visible:
+            self.show()
         self.settings.setValue("on_top", on)
 
     def tick(self):
@@ -215,6 +257,7 @@ class MainWindow(QMainWindow):
 
     def contextMenuEvent(self, e):
         m = QMenu(self)
+        m.addAction(self.pick_action)
         m.addAction(self.top_action)
         m.exec(e.globalPos())
 
@@ -222,6 +265,10 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     w = MainWindow()
+    if not w.choose_zones() and not w.selected:
+        sys.exit(0)
+    if not w.clocks:
+        w.refresh()
     w.show()
     sys.exit(app.exec())
 
